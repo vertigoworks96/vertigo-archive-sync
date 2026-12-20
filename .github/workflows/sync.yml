@@ -28,6 +28,8 @@ jobs:
           TUMBLR_RSS: https://vertigoarchive.com/rss
         run: |
           echo "Longitud de TUMBLR_API_KEY: ${#TUMBLR_API_KEY}"
+          H=$(printf %s "$TUMBLR_API_KEY" | sha256sum | cut -c1-8)
+          echo "Huella de TUMBLR_API_KEY: $H"
           python3 sync.py
 
       - name: Guardar estado
