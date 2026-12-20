@@ -26,7 +26,9 @@ jobs:
           TUMBLR_BLOG: vertigoarchive.com
           ARENA_CHANNEL: vertigo-archive
           TUMBLR_RSS: https://vertigoarchive.com/rss
-        run: python3 sync.py
+        run: |
+          echo "Longitud de TUMBLR_API_KEY: ${#TUMBLR_API_KEY}"
+          python3 sync.py
 
       - name: Guardar estado
         if: always()
