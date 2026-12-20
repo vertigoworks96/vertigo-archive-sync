@@ -1,0 +1,38 @@
+name: Vertigo Archive → Are.na
+
+on:
+  schedule:
+    - cron: "23 * * * *"   # cada hora, en el minuto 23 (hora UTC)
+  workflow_dispatch:        # botón "Run workflow" para lanzarlo a mano
+
+permissions:
+  contents: write           # para guardar state.json en el repo
+
+concurrency:
+  group: vertigo-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sincronizar
+        env:
+          ARENA_TOKEN: ${{ secrets.ARENA_TOKEN }}
+          ARENA_CHANNEL: vertigo-archive
+          TUMBLR_RSS: https://vertigoarchive.com/rss
+        run: python3 sync.py
+
+      - name: Guardar estado
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "vertigo-sync"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "Actualizar estado de sincronización"
+            git push
+          fi
