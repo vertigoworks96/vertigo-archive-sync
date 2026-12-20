@@ -67,7 +67,14 @@ def fetch_feed():
     if RSS_FILE:
         with open(RSS_FILE, "rb") as f:
             return f.read()
-    req = urllib.request.Request(RSS_URL, headers={"User-Agent": "vertigo-archive-sync/1.0"})
+    # Parámetro único en cada petición para que Tumblr no devuelva una copia en caché del feed.
+    sep = "&" if "?" in RSS_URL else "?"
+    url = f"{RSS_URL}{sep}nocache={int(time.time())}"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "vertigo-archive-sync/1.0",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    })
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.read()
 
@@ -235,6 +242,8 @@ def main():
     seen = set(state["seen"])
     new_posts = [p for p in posts if p["id"] not in seen]
     print(f"{len(posts)} posts en el feed, {len(new_posts)} nuevos.")
+    if posts:
+        print(f"Post más reciente en el feed: {posts[-1]['link']}")
 
     if len(new_posts) == len(posts) and posts:
         print("Aviso: todos los posts del feed son nuevos. Si has reblogueado más de 20 desde la "
