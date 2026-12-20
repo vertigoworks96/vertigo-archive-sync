@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
 Vertigo Archive -> Are.na
-Lee el RSS de Tumblr y añade a un canal de Are.na cada imagen de los posts nuevos.
+Lee los posts nuevos de Tumblr y añade a un canal de Are.na cada imagen.
+Si hay TUMBLR_API_KEY usa la API oficial de Tumblr (sin caché); si no, el RSS.
 
 Variables de entorno:
   ARENA_TOKEN    Token personal de Are.na con permiso de escritura (secret de GitHub).
   ARENA_CHANNEL  Slug del canal de Are.na (por defecto: vertigo-archive).
-  TUMBLR_RSS     URL del feed (por defecto: https://vertigoarchive.com/rss).
+  TUMBLR_API_KEY OAuth Consumer Key de la app registrada en Tumblr (secret de GitHub).
+  TUMBLR_BLOG    Identificador del blog para la API (por defecto: vertigoarchive.com).
+  TUMBLR_RSS     URL del feed, solo si no hay API key (por defecto: https://vertigoarchive.com/rss).
   STATE_FILE     Archivo donde se guardan los posts ya procesados (por defecto: state.json).
   DRY_RUN        Si vale 1, no publica nada: solo muestra lo que haría.
   RSS_FILE       (Solo pruebas) leer el feed de un archivo local en vez de la URL.
+  API_FILE       (Solo pruebas) leer la respuesta de la API de un archivo local.
 
 Primera ejecución: si no existe STATE_FILE, marca todo lo que hay ahora en el feed
 como ya visto y no publica nada. A partir de ahí solo sube lo nuevo.
@@ -17,6 +21,7 @@ como ya visto y no publica nada. A partir de ahí solo sube lo nuevo.
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -29,6 +34,9 @@ ARENA_API = os.environ.get("ARENA_API", "https://api.are.na/v3/blocks")
 TOKEN = os.environ.get("ARENA_TOKEN", "")
 CHANNEL = os.environ.get("ARENA_CHANNEL", "vertigo-archive")
 RSS_URL = os.environ.get("TUMBLR_RSS", "https://vertigoarchive.com/rss")
+TUMBLR_API_KEY = os.environ.get("TUMBLR_API_KEY", "").strip()
+TUMBLR_BLOG = os.environ.get("TUMBLR_BLOG", "vertigoarchive.com")
+API_FILE = os.environ.get("API_FILE")
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 RSS_FILE = os.environ.get("RSS_FILE")
@@ -168,6 +176,85 @@ def parse_feed(xml_bytes):
     return posts
 
 
+# ---------------------------------------------------------------- API de Tumblr (NPF)
+
+def fetch_api():
+    if API_FILE:
+        with open(API_FILE, "rb") as f:
+            return json.loads(f.read())
+    from urllib.parse import urlencode
+    qs = urlencode({"api_key": TUMBLR_API_KEY, "npf": "true", "limit": 20})
+    url = f"https://api.tumblr.com/v2/blog/{TUMBLR_BLOG}/posts?{qs}"
+    req = urllib.request.Request(url, headers={"User-Agent": "vertigo-archive-sync/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"La API de Tumblr respondió {e.code}: {detail}") from None
+
+
+def _blocks_text_and_images(blocks, images, texts):
+    for b in blocks or []:
+        t = b.get("type")
+        if t == "image":
+            media = b.get("media") or []
+            if media:
+                # media viene ordenado de más ancho a más estrecho
+                best = max(media, key=lambda m: m.get("width") or 0)
+                url = best.get("url")
+                if url and url not in images:
+                    images.append(url)
+        elif t == "text":
+            txt = (b.get("text") or "").strip()
+            if txt:
+                texts.append(txt)
+
+
+def parse_api(data):
+    posts = []
+    for p in (data.get("response") or {}).get("posts", []):
+        if p.get("state") not in (None, "published"):
+            continue
+        images, texts = [], []
+        trail = p.get("trail") or []
+        for item in trail:
+            _blocks_text_and_images(item.get("content"), images, texts)
+        _blocks_text_and_images(p.get("content"), images, texts)
+        source = None
+        if trail:
+            last = trail[-1]
+            source = (last.get("blog") or {}).get("name") or last.get("broken_blog_name")
+        source = source or p.get("reblogged_from_name")
+        caption = "\n\n".join(texts)
+        posts.append({
+            "id": p.get("id_string") or str(p.get("id")),
+            "link": p.get("post_url") or "",
+            "title": (texts[0].splitlines()[0][:120] if texts else ""),
+            "images": images,
+            "source_blog": source,
+            "caption": caption,
+        })
+    posts.reverse()  # la API devuelve del más nuevo al más antiguo
+    return posts
+
+
+def post_key(value):
+    """Normaliza un ID: tanto 'https://blog/post/123/slug' (RSS) como '123' (API) -> '123'."""
+    m = re.search(r"/post/(\d+)", value or "")
+    if m:
+        return m.group(1)
+    return str(value or "").strip()
+
+
+def get_posts():
+    if TUMBLR_API_KEY or API_FILE:
+        print("Fuente: API de Tumblr")
+        return parse_api(fetch_api())
+    print("Fuente: RSS")
+    return parse_feed(fetch_feed())
+
+
 # ---------------------------------------------------------------- Are.na
 
 def arena_post(body):
@@ -227,7 +314,9 @@ def blocks_for(post):
 # ---------------------------------------------------------------- main
 
 def main():
-    posts = parse_feed(fetch_feed())
+    posts = get_posts()
+    for p in posts:
+        p["id"] = post_key(p["id"])
     state = load_state()
 
     if state is None:
@@ -239,8 +328,17 @@ def main():
     if not DRY_RUN and not TOKEN:
         sys.exit("Falta ARENA_TOKEN (revisa el secret del repositorio).")
 
-    seen = set(state["seen"])
-    new_posts = [p for p in posts if p["id"] not in seen]
+    seen = {post_key(x) for x in state["seen"]}
+    partial_ids = {post_key(k) for k in state.get("partial", {})}
+    # Los IDs de Tumblr crecen con el tiempo: nunca publicamos algo más antiguo que lo último ya visto
+    # (salvo un post que se quedó a medias), para no volcar posts viejos por accidente.
+    numeric_seen = [int(x) for x in seen if x.isdigit()]
+    newest_seen = max(numeric_seen) if numeric_seen else 0
+    new_posts = [
+        p for p in posts
+        if p["id"] not in seen
+        and (p["id"] in partial_ids or not p["id"].isdigit() or int(p["id"]) > newest_seen)
+    ]
     print(f"{len(posts)} posts en el feed, {len(new_posts)} nuevos.")
     if posts:
         print(f"Post más reciente en el feed: {posts[-1]['link']}")
@@ -256,7 +354,7 @@ def main():
 
     for post in new_posts:
         blocks = blocks_for(post)
-        done = partial.get(post["id"], 0)
+        done = next((v for k, v in partial.items() if post_key(k) == post["id"]), 0)
         print(f"- {post['link']} ({len(blocks)} bloque/s){' [ya subidos ' + str(done) + ']' if done else ''}")
         ok = True
         for i, body in enumerate(blocks):
@@ -277,7 +375,8 @@ def main():
                 break
         if ok and not DRY_RUN:
             state["seen"].append(post["id"])
-            partial.pop(post["id"], None)
+            for k in [k for k in partial if post_key(k) == post["id"]]:
+                partial.pop(k, None)
         if not DRY_RUN:
             save_state(state)
 
