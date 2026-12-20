@@ -22,15 +22,10 @@ jobs:
       - name: Sincronizar
         env:
           ARENA_TOKEN: ${{ secrets.ARENA_TOKEN }}
-          TUMBLR_API_KEY: ${{ secrets.TUMBLR_API_KEY }}
           TUMBLR_BLOG: vertigoarchive.com
           ARENA_CHANNEL: vertigo-archive
           TUMBLR_RSS: https://vertigoarchive.com/rss
-        run: |
-          echo "Longitud de TUMBLR_API_KEY: ${#TUMBLR_API_KEY}"
-          H=$(printf %s "$TUMBLR_API_KEY" | sha256sum | cut -c1-8)
-          echo "Huella de TUMBLR_API_KEY: $H"
-          python3 sync.py
+        run: python3 sync.py
 
       - name: Guardar estado
         if: always()
