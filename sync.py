@@ -2,7 +2,7 @@
 """
 Vertigo Archive -> Are.na
 Lee los posts nuevos de Tumblr y añade a un canal de Are.na cada imagen.
-Si hay TUMBLR_API_KEY usa la API oficial de Tumblr (sin caché); si no, el RSS.
+Fuentes, por orden: API v2 de Tumblr (si hay TUMBLR_API_KEY), API v1 (sin clave) y RSS.
 
 Variables de entorno:
   ARENA_TOKEN    Token personal de Are.na con permiso de escritura (secret de GitHub).
@@ -13,7 +13,8 @@ Variables de entorno:
   STATE_FILE     Archivo donde se guardan los posts ya procesados (por defecto: state.json).
   DRY_RUN        Si vale 1, no publica nada: solo muestra lo que haría.
   RSS_FILE       (Solo pruebas) leer el feed de un archivo local en vez de la URL.
-  API_FILE       (Solo pruebas) leer la respuesta de la API de un archivo local.
+  API_FILE       (Solo pruebas) leer la respuesta de la API v2 de un archivo local.
+  V1_FILE        (Solo pruebas) leer la respuesta de la API v1 de un archivo local.
 
 Primera ejecución: si no existe STATE_FILE, marca todo lo que hay ahora en el feed
 como ya visto y no publica nada. A partir de ahí solo sube lo nuevo.
@@ -37,6 +38,7 @@ RSS_URL = os.environ.get("TUMBLR_RSS", "https://vertigoarchive.com/rss")
 TUMBLR_API_KEY = os.environ.get("TUMBLR_API_KEY", "").strip()
 TUMBLR_BLOG = os.environ.get("TUMBLR_BLOG", "vertigoarchive.com")
 API_FILE = os.environ.get("API_FILE")
+V1_FILE = os.environ.get("V1_FILE")
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 RSS_FILE = os.environ.get("RSS_FILE")
@@ -242,6 +244,56 @@ def parse_api(data):
     return posts
 
 
+# ---------------------------------------------------------------- API antigua de Tumblr (v1, sin clave)
+
+def fetch_v1():
+    if V1_FILE:
+        with open(V1_FILE, encoding="utf-8") as f:
+            raw = f.read()
+    else:
+        url = f"https://{TUMBLR_BLOG}/api/read/json?num=20&nocache={int(time.time())}"
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (compatible; vertigo-archive-sync/1.0; +https://vertigoarchive.com)",
+            "Cache-Control": "no-cache",
+        })
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode("utf-8", "replace")
+    # La respuesta es "var tumblr_api_read = {...};"
+    start, end = raw.find("{"), raw.rfind("}")
+    return json.loads(raw[start:end + 1])
+
+
+def parse_v1(data):
+    posts = []
+    for p in data.get("posts", []):
+        html = " ".join(str(p.get(k) or "") for k in (
+            "regular-body", "photo-caption", "video-caption", "link-description", "quote-text"))
+        parsed = PostHTML()
+        parsed.feed(html)
+        images = []
+        for ph in p.get("photos") or []:
+            u = ph.get("photo-url-1280")
+            if u and u not in images:
+                images.append(u)
+        if p.get("photo-url-1280") and p["photo-url-1280"] not in images:
+            images.append(p["photo-url-1280"])
+        for u in parsed.images:
+            if u not in images:
+                images.append(u)
+        source = parsed.source_blog or p.get("reblogged-from-name")
+        caption = [t for t in parsed.text_parts if not (source and t.rstrip(":").strip() == source)]
+        posts.append({
+            "id": str(p.get("id")),
+            "link": p.get("url-with-slug") or p.get("url") or "",
+            "title": (p.get("regular-title") or "").strip(),
+            "images": images,
+            "source_blog": source,
+            "caption": "\n\n".join(caption),
+        })
+    posts.reverse()
+    return posts
+
+
 def post_key(value):
     """Normaliza un ID: tanto 'https://blog/post/123/slug' (RSS) como '123' (API) -> '123'."""
     m = re.search(r"/post/(\d+)", value or "")
@@ -251,9 +303,20 @@ def post_key(value):
 
 
 def get_posts():
+    """Prueba las fuentes en orden: API v2 (si hay clave), API v1 (sin clave) y RSS."""
     if TUMBLR_API_KEY or API_FILE:
-        print("Fuente: API de Tumblr")
-        return parse_api(fetch_api())
+        try:
+            posts = parse_api(fetch_api())
+            print("Fuente: API de Tumblr (v2)")
+            return posts
+        except Exception as e:
+            print(f"Aviso: la API v2 de Tumblr falló ({e}). Pruebo la API v1.")
+    try:
+        posts = parse_v1(fetch_v1())
+        print("Fuente: API de Tumblr (v1, sin clave)")
+        return posts
+    except Exception as e:
+        print(f"Aviso: la API v1 de Tumblr falló ({e}). Uso el RSS.")
     print("Fuente: RSS")
     return parse_feed(fetch_feed())
 
