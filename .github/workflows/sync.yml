@@ -22,6 +22,8 @@ jobs:
       - name: Sincronizar
         env:
           ARENA_TOKEN: ${{ secrets.ARENA_TOKEN }}
+          TUMBLR_API_KEY: ${{ secrets.TUMBLR_API_KEY }}
+          TUMBLR_BLOG: vertigoarchive.com
           ARENA_CHANNEL: vertigo-archive
           TUMBLR_RSS: https://vertigoarchive.com/rss
         run: python3 sync.py
