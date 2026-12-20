@@ -185,7 +185,10 @@ def fetch_api():
     from urllib.parse import urlencode
     qs = urlencode({"api_key": TUMBLR_API_KEY, "npf": "true", "limit": 20})
     url = f"https://api.tumblr.com/v2/blog/{TUMBLR_BLOG}/posts?{qs}"
-    req = urllib.request.Request(url, headers={"User-Agent": "vertigo-archive-sync/1.0"})
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; vertigo-archive-sync/1.0; +https://vertigoarchive.com)",
+        "Accept": "application/json",
+    })
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read())
