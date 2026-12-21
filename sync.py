@@ -49,6 +49,7 @@ PAUSE_BETWEEN_BLOCKS = float(os.environ.get("PAUSE", "2.5"))
 # Cada 30 días se actualiza la fecha del state.json para que haya un commit y no se pare.
 KEEPALIVE_DAYS = 30
 MAX_SEEN = 2000  # cuántos IDs de post recordar como máximo
+MAX_TUMBLR_FAILURES = 6  # horas seguidas sin respuesta de Tumblr antes de marcar la ejecución como fallida
 
 
 # ---------------------------------------------------------------- estado
@@ -302,6 +303,18 @@ def post_key(value):
     return str(value or "").strip()
 
 
+def _with_retries(label, fn, tries=3, wait=20):
+    """Tumblr a veces responde 429 (demasiadas peticiones) o falla un momento: reintenta con pausa."""
+    for attempt in range(1, tries + 1):
+        try:
+            return fn()
+        except Exception as e:
+            if attempt == tries:
+                raise
+            print(f"Aviso: {label} falló ({e}). Reintento {attempt}/{tries - 1} en {wait * attempt}s.")
+            time.sleep(wait * attempt)
+
+
 def get_posts():
     """Prueba las fuentes en orden: API v2 (si hay clave), API v1 (sin clave) y RSS."""
     if TUMBLR_API_KEY or API_FILE:
@@ -312,13 +325,14 @@ def get_posts():
         except Exception as e:
             print(f"Aviso: la API v2 de Tumblr falló ({e}). Pruebo la API v1.")
     try:
-        posts = parse_v1(fetch_v1())
+        posts = _with_retries("la API v1 de Tumblr", lambda: parse_v1(fetch_v1()))
         print("Fuente: API de Tumblr (v1, sin clave)")
         return posts
     except Exception as e:
         print(f"Aviso: la API v1 de Tumblr falló ({e}). Uso el RSS.")
+    posts = _with_retries("el RSS de Tumblr", lambda: parse_feed(fetch_feed()), tries=2)
     print("Fuente: RSS")
-    return parse_feed(fetch_feed())
+    return posts
 
 
 # ---------------------------------------------------------------- Are.na
@@ -380,16 +394,32 @@ def blocks_for(post):
 # ---------------------------------------------------------------- main
 
 def main():
-    posts = get_posts()
+    state = load_state()
+    try:
+        posts = get_posts()
+    except Exception as e:
+        # Tumblr no responde (p. ej. 429). No es grave: lo nuevo se recoge en la siguiente hora.
+        # Solo se marca como fallo si lleva demasiadas horas seguidas así.
+        if state is None:
+            raise
+        fails = state.get("tumblr_failures", 0) + 1
+        state["tumblr_failures"] = fails
+        save_state(state)
+        print(f"Tumblr no responde ({e}). Fallo seguido número {fails}; se reintentará en la próxima ejecución.")
+        if fails >= MAX_TUMBLR_FAILURES:
+            sys.exit(f"Tumblr lleva {fails} ejecuciones seguidas sin responder.")
+        return
     for p in posts:
         p["id"] = post_key(p["id"])
-    state = load_state()
 
     if state is None:
         state = {"seen": [p["id"] for p in posts], "last_keepalive": now_iso()}
         save_state(state)
         print(f"Primera ejecución: marco {len(posts)} posts actuales como ya vistos. No publico nada.")
         return
+
+    if state.pop("tumblr_failures", None) and not DRY_RUN:
+        save_state(state)
 
     if not DRY_RUN and not TOKEN:
         sys.exit("Falta ARENA_TOKEN (revisa el secret del repositorio).")
